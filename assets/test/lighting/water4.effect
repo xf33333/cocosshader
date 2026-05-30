@@ -1,0 +1,241 @@
+// Effect Syntax Guide: https://docs.cocos.com/creator/manual/zh/shader/index.html
+// 俯视水面效果：从垂直向下视角观察水面，包含折射、焦散、水底纹理和水面高光。
+
+CCEffect %{
+  techniques:
+  - name: transparent
+    passes:
+    - vert: vs:vert
+      frag: fs:frag
+      blendState:
+        targets:
+        - blend: true
+          blendSrc: src_alpha
+          blendDst: one_minus_src_alpha
+          blendSrcAlpha: src_alpha
+          blendDstAlpha: one_minus_src_alpha
+      depthStencilState:
+        depthWrite: false
+      rasterizerState:
+        cullMode: None
+      properties:
+        # mainTexture：水面反射贴图。没有反射图时用黑图，避免默认白图把画面冲成白色。
+        mainTexture: { value: black }
+        # groundTexture：水底纹理。默认灰图会显示一层柔和的水底颜色。
+        groundTexture: { value: grey }
+        # depthTexture：深度/遮蔽纹理。越亮水底越清晰，默认灰图避免整屏过曝。
+        depthTexture: { value: grey }
+        # waterColor：主水色，同时 alpha 参与最终透明度。
+        waterColor: { value: [0.30, 0.70, 0.70, 1.0], editor: { type: color } }
+        # skyTopColor：水面高光/反射偏色。
+        skyTopColor: { value: [0.30, 0.60, 0.90, 1.0], editor: { type: color } }
+        # skyHorizonColor：保留给兼容参数，目前俯视模式不直接使用。
+        skyHorizonColor: { value: [1.0, 1.0, 1.0, 1.0], editor: { type: color } }
+        # resolution：虚拟渲染分辨率，用于保持 UV 宽高比，通常填屏幕宽高。
+        resolution: { value: [1280.0, 720.0, 0.0, 0.0], target: resolutionParams }
+        # waveSize：波纹尺寸，数值越大波纹越宽。
+        waveSize: { value: 5.0, target: waterParams.x }
+        # clarity：水体清澈度，越大越能看到水底。
+        clarity: { value: 35.0, target: waterParams.y }
+        # timeScale：动画速度，0 表示静止。
+        timeScale: { value: 1.0, target: waterParams.z }
+        # alpha：整体透明度。
+        alpha: { value: 1.0, target: waterParams.w }
+        # surfaceThickness：水面高光线宽，越大高光范围越宽。
+        surfaceThickness: { value: 0.05, target: surfaceParams.x }
+        # reflectionStrength：反射贴图强度。默认较低，避免无贴图时画面发白/发黑。
+        reflectionStrength: { value: 0.18, target: surfaceParams.y }
+        # refractionStrength：折射扰动强度，越大水底扭曲越明显。
+        refractionStrength: { value: 0.08, target: surfaceParams.z }
+        # causticStrength：焦散亮纹强度。
+        causticStrength: { value: 0.45, target: surfaceParams.w }
+        # groundScale：水底纹理缩放，越大纹理越疏。
+        groundScale: { value: 50.0, target: textureParams.x }
+        # depthScale：深度纹理缩放，越大深浅变化越疏。
+        depthScale: { value: 10.0, target: textureParams.y }
+        # groundExposure：水底亮度，过大会导致画面发白。
+        groundExposure: { value: 0.85, target: textureParams.z }
+        # viewScale：俯视范围，越小越近，越大能看到更大面积水面。
+        viewScale: { value: 8.0, target: textureParams.w }
+}%
+
+CCProgram vs %{
+  precision highp float;
+
+  #include <builtin/uniforms/cc-global>
+  #include <builtin/uniforms/cc-local>
+
+  in vec3 a_position;
+  in vec4 a_color;
+  in vec2 a_texCoord;
+
+  out vec4 v_color;
+  out vec2 v_uv0;
+
+  vec4 vert () {
+    vec4 pos = vec4(a_position, 1.0);
+
+    #if CC_USE_MODEL
+      pos = cc_matViewProj * cc_matWorld * pos;
+    #else
+      pos = cc_matViewProj * pos;
+    #endif
+
+    v_color = a_color;
+    v_uv0 = a_texCoord;
+
+    return pos;
+  }
+}%
+
+CCProgram fs %{
+  precision highp float;
+
+  #include <builtin/uniforms/cc-global>
+  #include <legacy/output>
+
+  in vec4 v_color;
+  in vec2 v_uv0;
+
+  uniform sampler2D mainTexture;
+  uniform sampler2D groundTexture;
+  uniform sampler2D depthTexture;
+
+  uniform Water4Params {
+    vec4 waterColor;
+    vec4 skyTopColor;
+    vec4 skyHorizonColor;
+    vec4 resolutionParams; // xy：虚拟渲染分辨率。
+    vec4 waterParams;     // x：波纹尺寸，y：清澈度，z：动画速度，w：透明度。
+    vec4 surfaceParams;   // x：高光线宽，y：反射强度，z：折射强度，w：焦散强度。
+    vec4 textureParams;   // x：水底缩放，y：深度缩放，z：水底亮度，w：俯视范围。
+  };
+
+  const float PI = 3.14159365;
+
+  float hash (vec3 p3) {
+    p3 = fract(p3 * 0.1031);
+    p3 += dot(p3, p3.zyx + 33.33);
+    return fract((p3.x + p3.y) * p3.z);
+  }
+
+  float sinlerp (float a, float b, float w) {
+    return mix(a, b, (sin(w * PI - PI * 0.5) + 1.0) * 0.5);
+  }
+
+  float vn (vec2 p, float s) {
+    s = max(s, 0.0001);
+    vec2 cellp = floor(p / s);
+    vec2 relp = mod(p, s);
+
+    float g1 = hash(vec3(cellp, 1.0));
+    float g2 = hash(vec3(cellp.x + 1.0, cellp.y, 1.0));
+    float g3 = hash(vec3(cellp.x + 1.0, cellp.y + 1.0, 1.0));
+    float g4 = hash(vec3(cellp.x, cellp.y + 1.0, 1.0));
+
+    float bx = sinlerp(g1, g2, relp.x / s);
+    float tx = sinlerp(g4, g3, relp.x / s);
+    return sinlerp(bx, tx, relp.y / s);
+  }
+
+  float dbn (vec2 p, float s) {
+    float o = s * 0.5;
+    float n0 = vn(p, s);
+    float n1 = vn(p + vec2(o, o), s);
+    float n2 = vn(p + vec2(-o, o), s);
+    float n3 = vn(p + vec2(o, -o), s);
+    float n4 = vn(p + vec2(-o, -o), s);
+    return (2.0 * n0 + 1.5 * n1 + 1.25 * n2 + 1.125 * n3 + n4) / 7.0;
+  }
+
+  vec2 plane (vec3 ro, vec3 rd) {
+    float safeY = abs(rd.y) < 0.0001 ? (rd.y < 0.0 ? -0.0001 : 0.0001) : rd.y;
+    float x = ro.x - ro.y * (rd.x / safeY);
+    float y = ro.z - ro.y * (rd.z / safeY);
+    return vec2(x / 3.0, y / 3.0);
+  }
+
+  float smin (float a, float b, float k) {
+    k = max(k, 0.0001);
+    float r = exp2(-a / k) + exp2(-b / k);
+    return -k * log2(r);
+  }
+
+  float caustic (vec2 p, float s, float time) {
+    p *= s;
+
+    float spd = 400.0;
+    float distort1 = vn(p + vec2(time * spd, 0.0), 60.0) * 50.0;
+    float distort2 = vn(p - vec2(time * spd, 0.0), 120.0) * 100.0;
+    float peaks = dbn(p + vec2(distort1) + vec2(0.0, time * (spd * 0.5)), 40.0);
+    float peaks2 = dbn(p + vec2(distort2) - vec2(0.0, time * (spd * 0.5)), 40.0);
+    float mapeaks = smin(peaks, peaks2, 0.1);
+    return clamp((0.2 - abs((mapeaks - 0.4) * 2.0)) * 5.0 - vn(p + vec2(time * (spd * 0.5)), 60.0), 0.0, 1.0);
+  }
+
+  vec2 aspectUv (vec2 uv01, vec2 resolution) {
+    vec2 uv = uv01 - 0.5;
+    uv.x *= resolution.x / resolution.y;
+    return uv;
+  }
+
+  vec2 topDownCoord (vec2 uv01, vec2 resolution) {
+    return aspectUv(uv01, resolution) * max(textureParams.w, 0.0001);
+  }
+
+  vec2 surfaceDistortion (vec2 pc, float waveSize, float time) {
+    float a = dbn(pc + vec2(time * 7.5, time * 1.4), waveSize / 3.0);
+    float b = dbn(pc - vec2(time * 5.2, time * 2.7), waveSize / 2.2);
+    float c = dbn(pc.yx + vec2(-time * 3.1, time * 4.3), waveSize / 4.0);
+    return vec2(a - b, c - a) * surfaceParams.z;
+  }
+
+  float surfaceHighlight (vec2 pc, float waveSize, float time) {
+    float a = dbn(pc + vec2(time * 7.5, 0.0), waveSize / 3.0);
+    float b = dbn(pc - vec2(time * 7.5, 0.0), waveSize / 3.0);
+    float ridge = abs(a - b);
+    return 1.0 - smoothstep(0.0, max(surfaceParams.x, 0.0001), ridge);
+  }
+
+  vec4 topDownWater (vec2 uv01, vec2 resolution, float time, vec2 distortion) {
+    vec2 pc = topDownCoord(uv01, resolution);
+    vec2 refractedPc = pc + distortion;
+    float depthScale = max(textureParams.y, 0.0001);
+    float groundScale = max(textureParams.x, 0.0001);
+
+    float depth = texture(depthTexture, refractedPc / depthScale).x;
+    float caus = caustic(refractedPc, waterParams.x * 10.0, time) * surfaceParams.w;
+    vec4 ground = texture(groundTexture, refractedPc / groundScale + distortion * 0.02);
+    ground.rgb *= textureParams.z * (0.55 + depth * 0.45) * (1.0 + caus);
+    ground.rgb = ground.rgb / (ground.rgb + vec3(0.85));
+
+    float clarityMask = clamp(waterParams.y / 50.0, 0.0, 1.0);
+    float groundVisibility = clamp(depth * clarityMask, 0.0, 1.0);
+    vec4 col = mix(waterColor, ground, groundVisibility);
+    col.rgb += waterColor.rgb * caus * 0.35;
+    col.a = 1.0;
+    return col;
+  }
+
+  vec4 frag () {
+    vec2 resolution = max(resolutionParams.xy, vec2(1.0));
+    vec2 uv01 = v_uv0;
+    vec2 pc = topDownCoord(uv01, resolution);
+    float time = cc_time.x * waterParams.z;
+
+    float waveSize = max(waterParams.x, 0.0001);
+    vec2 distortion = surfaceDistortion(pc, waveSize, time);
+    vec4 col = topDownWater(uv01, resolution, time, distortion);
+
+    vec2 reflectUv = uv01 + distortion;
+    vec4 reflected = texture(mainTexture, reflectUv);
+    float ripple = surfaceHighlight(pc, waveSize, time);
+    float centerFalloff = 1.0 - smoothstep(0.15, 0.85, length(aspectUv(uv01, resolution)));
+    float reflectionMask = clamp((ripple * 0.65 + centerFalloff * 0.18) * surfaceParams.y, 0.0, 1.0);
+    col = mix(col, reflected, reflectionMask);
+    col.rgb += skyTopColor.rgb * ripple * surfaceParams.y * 0.25;
+
+    col.a = clamp(waterParams.w * waterColor.a * v_color.a, 0.0, 1.0);
+    return CCFragOutput(vec4(col.rgb * v_color.rgb, col.a));
+  }
+}%

@@ -1,0 +1,43 @@
+{
+  "__type__": "cc.Material",
+  "_name": "",
+  "_objFlags": 0,
+  "__editorExtras__": {},
+  "_native": "",
+  "_effectAsset": {
+    "__uuid__": "a5d2d4ea-eb84-4c6b-ae84-a7d1fb33a01d",
+    "__expectedType__": "cc.EffectAsset"
+  },
+  "_techIdx": 0,
+  "_defines": [
+    {
+      "SAMPLE_FROM_RT": true
+    }
+  ],
+  "_states": [
+    {
+      "rasterizerState": {},
+      "depthStencilState": {},
+      "blendState": {
+        "targets": [
+          {}
+        ]
+      }
+    }
+  ],
+  "_props": [
+    {
+      "iChannel1": {
+        "__uuid__": "4119435e-2155-4120-adc5-3775204da9e6",
+        "__expectedType__": "cc.RenderTexture"
+      },
+      "eraseCenter": {
+        "__type__": "cc.Vec2",
+        "x": 0,
+        "y": 0.5
+      },
+      "eraseRadius": 0.5,
+      "eraseEdge": 0.021
+    }
+  ]
+}

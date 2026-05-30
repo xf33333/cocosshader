@@ -1,0 +1,220 @@
+// Effect Syntax Guide: https://docs.cocos.com/creator/manual/zh/shader/index.html
+// 真实感风格水面：多层波浪、折射、泡沫、焦散和闪光。
+
+CCEffect %{
+  techniques:
+  - name: transparent
+    passes:
+    - vert: vs:vert
+      frag: fs:frag
+      blendState:
+        targets:
+        - blend: true
+          blendSrc: src_alpha
+          blendDst: one_minus_src_alpha
+          blendSrcAlpha: src_alpha
+          blendDstAlpha: one_minus_src_alpha
+      depthStencilState:
+        depthWrite: false
+      rasterizerState:
+        cullMode: None
+      properties:
+        # mainTexture：水面底图/噪声图，使用白图时显示纯程序化水面。
+        mainTexture: { value: white }
+        # shallowColor：浅水颜色，主要影响波峰、高光和靠近视线的亮部。
+        shallowColor: { value: [0.20, 0.82, 0.95, 0.78], editor: { type: color } }
+        # deepColor：深水颜色，主要影响波谷和远处暗部。
+        deepColor: { value: [0.015, 0.16, 0.40, 0.88], editor: { type: color } }
+        # foamColor：泡沫颜色，用于波峰白沫和浪花边缘。
+        foamColor: { value: [0.88, 0.98, 1.0, 1.0], editor: { type: color } }
+        # reflectionColor：反射颜色，用于 Fresnel 边缘光和太阳闪光。
+        reflectionColor: { value: [0.92, 0.98, 1.0, 1.0], editor: { type: color } }
+        # waveSpeed：波浪动画速度。
+        waveSpeed: { value: 0.75, target: params.x }
+        # waveStrength：水面折射/扭曲强度。
+        waveStrength: { value: 0.030, target: params.y }
+        # waveFrequency：波浪密度，数值越大波纹越密。
+        waveFrequency: { value: 17.0, target: params.z }
+        # alpha：整体透明度。
+        alpha: { value: 0.86, target: params.w }
+        # fresnelPower：Fresnel 边缘光锐度。
+        fresnelPower: { value: 3.6, target: opticalParams.x }
+        # fresnelStrength：Fresnel 边缘光强度。
+        fresnelStrength: { value: 0.55, target: opticalParams.y }
+        # refractionStrength：额外折射强度，用于增强水下扰动。
+        refractionStrength: { value: 0.038, target: opticalParams.z }
+        # depthFade：深浅水渐变权重，越大越依赖纵向深度。
+        depthFade: { value: 0.82, target: opticalParams.w }
+        # foamAmount：泡沫数量/强度。
+        foamAmount: { value: 0.55, target: detailParams.x }
+        # foamSharpness：泡沫阈值，越大泡沫越少且更集中。
+        foamSharpness: { value: 0.72, target: detailParams.y }
+        # causticStrength：焦散亮纹强度。
+        causticStrength: { value: 0.32, target: detailParams.z }
+        # glintStrength：阳光闪烁高光强度。
+        glintStrength: { value: 0.70, target: detailParams.w }
+        # textureFlow：底图流动速度。
+        textureFlow: { value: 0.10, target: flowParams.x }
+        # rippleScale：细碎涟漪噪声缩放。
+        rippleScale: { value: 48.0, target: flowParams.y }
+        # rippleStrength：细碎涟漪强度。
+        rippleStrength: { value: 0.42, target: flowParams.z }
+        # colorContrast：水色明暗对比。
+        colorContrast: { value: 1.12, target: flowParams.w }
+}%
+
+CCProgram vs %{
+  precision highp float;
+
+  #include <builtin/uniforms/cc-global>
+  #include <builtin/uniforms/cc-local>
+
+  in vec3 a_position; // 顶点本地坐标。
+  in vec4 a_color; // 顶点颜色，用于整体染色和透明度叠加。
+  in vec2 a_texCoord; // 顶点 UV 坐标。
+
+  out vec4 v_color; // 传递到片元阶段的顶点颜色。
+  out vec2 v_uv0; // 传递到片元阶段的 UV 坐标。
+
+  vec4 vert () {
+    vec4 pos = vec4(a_position, 1.0); // 齐次顶点坐标。
+
+    #if CC_USE_MODEL
+      vec4 worldPos = cc_matWorld * pos; // 世界空间顶点坐标。
+      pos = cc_matViewProj * worldPos;
+    #else
+      pos = cc_matViewProj * pos;
+    #endif
+
+    v_uv0 = a_texCoord;
+    v_color = a_color;
+
+    return pos;
+  }
+}%
+
+CCProgram fs %{
+  precision highp float;
+
+  #include <builtin/uniforms/cc-global>
+  #include <legacy/output>
+
+  in vec4 v_color; // 插值后的顶点颜色。
+  in vec2 v_uv0; // 插值后的 UV 坐标。
+
+  uniform sampler2D mainTexture; // 水面底图/噪声贴图采样器。
+
+  uniform WaterParams {
+    vec4 shallowColor;    // 浅水颜色。
+    vec4 deepColor;       // 深水颜色。
+    vec4 foamColor;       // 泡沫颜色。
+    vec4 reflectionColor; // 反射和闪光颜色。
+    vec4 params;          // x: 波速，y: 波浪扭曲强度，z: 波浪频率，w: 透明度。
+    vec4 opticalParams;   // x: Fresnel 锐度，y: Fresnel 强度，z: 折射强度，w: 深浅渐变权重。
+    vec4 detailParams;    // x: 泡沫强度，y: 泡沫阈值，z: 焦散强度，w: 闪光强度。
+    vec4 flowParams;      // x: 贴图流速，y: 涟漪缩放，z: 涟漪强度，w: 色彩对比。
+  };
+
+  float hash (vec2 p) {
+    return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453123);
+  }
+
+  float noise (vec2 p) {
+    vec2 i = floor(p); // 噪声网格坐标。
+    vec2 f = fract(p); // 网格内局部坐标。
+    vec2 u = f * f * (3.0 - 2.0 * f); // 平滑插值权重。
+
+    float a = hash(i); // 左下角随机值。
+    float b = hash(i + vec2(1.0, 0.0)); // 右下角随机值。
+    float c = hash(i + vec2(0.0, 1.0)); // 左上角随机值。
+    float d = hash(i + vec2(1.0, 1.0)); // 右上角随机值。
+
+    return mix(mix(a, b, u.x), mix(c, d, u.x), u.y);
+  }
+
+  float fbm (vec2 p) {
+    float v = 0.0; // 分形噪声累积值。
+    float amp = 0.5; // 当前噪声层振幅。
+
+    for (int i = 0; i < 4; ++i) {
+      v += noise(p) * amp;
+      p = mat2(1.62, 1.17, -1.17, 1.62) * p;
+      amp *= 0.5;
+    }
+
+    return v;
+  }
+
+  float waveLayer (vec2 uv, vec2 dir, float frequency, float time, float phase) {
+    return sin(dot(uv, normalize(dir)) * frequency + time + phase);
+  }
+
+  vec2 waterNormal2D (vec2 uv, float time, float frequency) {
+    float waveA = waveLayer(uv, vec2(1.0, 0.22), frequency, time * 2.25, 0.0); // 主方向长波。
+    float waveB = waveLayer(uv, vec2(-0.42, 1.0), frequency * 1.37, time * 1.55, 1.8); // 交叉方向中波。
+    float waveC = waveLayer(uv, vec2(0.78, -0.62), frequency * 0.73, time * 2.85, 2.6); // 反向低频波。
+    float fine = fbm(uv * flowParams.y + vec2(time * 0.8, -time * 0.6)) * 2.0 - 1.0; // 细碎涟漪噪声。
+
+    return vec2(
+      waveA * 0.58 + waveB * 0.27 + fine * 0.15,
+      waveB * 0.52 + waveC * 0.33 + fine * 0.15
+    ) * flowParams.z;
+  }
+
+  float sparkle (vec2 uv, float time) {
+    vec2 cell = uv * 95.0; // 闪光网格坐标。
+    vec2 id = floor(cell); // 当前闪光格子 ID。
+    vec2 gv = fract(cell) - 0.5; // 格子内相对中心坐标。
+    vec2 jitter = vec2(hash(id + 17.0), hash(id + 41.0)) - 0.5; // 闪光点随机偏移。
+    float d = length(gv - jitter * 0.55); // 到闪光点中心的距离。
+    float pulse = clamp(sin(time * 4.8 + hash(id) * 6.2831853), 0.0, 1.0); // 随机相位闪烁。
+    return pow(1.0 - smoothstep(0.0, 0.42, d), 18.0) * pulse;
+  }
+
+  vec4 frag () {
+    vec2 uv = v_uv0; // 当前片元 UV。
+    float time = cc_time.x * params.x; // 受 waveSpeed 控制的动画时间。
+    float waveFrequency = max(params.z, 0.001); // 防止波浪频率为 0。
+
+    vec2 n2 = waterNormal2D(uv, time, waveFrequency); // 由多层波浪合成的二维水面法线/扰动。
+    float waveHeight = clamp((n2.x + n2.y) * 0.5 + 0.5, 0.0, 1.0); // 近似波峰高度。
+
+    vec2 flow = vec2(time * flowParams.x, -time * flowParams.x * 0.42); // 贴图流动方向。
+    vec2 refractUv = uv + n2 * params.y + n2 * opticalParams.z + flow; // 折射后采样 UV。
+    vec4 texColor = texture(mainTexture, refractUv); // 折射采样得到的底图颜色。
+
+    float verticalDepth = smoothstep(0.0, 1.0, uv.y); // 基于 UV 高度的深浅水渐变。
+    float depthMask = clamp(mix(waveHeight, verticalDepth, opticalParams.w), 0.0, 1.0); // 最终深浅水混合权重。
+    depthMask = pow(depthMask, max(flowParams.w, 0.001));
+
+    vec3 waterColor = mix(deepColor.rgb, shallowColor.rgb, depthMask); // 深水到浅水的基础颜色。
+    waterColor *= mix(vec3(0.82), texColor.rgb, 0.42);
+
+    float crest = smoothstep(detailParams.y, 1.0, waveHeight + fbm(uv * waveFrequency * 0.9 + time) * 0.16); // 波峰区域。
+    float foamMask = crest * detailParams.x; // 泡沫遮罩。
+    vec3 foam = foamColor.rgb * foamMask; // 泡沫颜色贡献。
+
+    float causticA = abs(sin((uv.x + n2.x * 0.08) * 42.0 + time * 2.1)); // 横向焦散条纹。
+    float causticB = abs(sin((uv.y + n2.y * 0.08) * 37.0 - time * 1.7)); // 纵向焦散条纹。
+    float caustics = pow(causticA * causticB, 3.5) * detailParams.z * (1.0 - depthMask); // 浅水焦散强度。
+
+    float viewFresnel = pow(1.0 - clamp(abs(uv.y - 0.5) * 2.0, 0.0, 1.0), opticalParams.x); // 视角方向 Fresnel。
+    float edgeFresnel = pow(clamp(length(uv - 0.5) * 1.45, 0.0, 1.0), opticalParams.x); // 边缘 Fresnel。
+    float fresnel = (viewFresnel * 0.45 + edgeFresnel) * opticalParams.y; // 合成反射强度。
+
+    float sunBand = exp(-pow((uv.y - 0.58) / 0.26, 2.0)); // 阳光高光带。
+    float glint = sparkle(uv + n2 * 0.04 + flow * 0.25, cc_time.x) * detailParams.w; // 水面粼光。
+    glint *= smoothstep(0.54, 1.0, waveHeight) * sunBand;
+
+    vec3 finalColor = waterColor; // 最终输出颜色累积。
+    finalColor += reflectionColor.rgb * fresnel;
+    finalColor += shallowColor.rgb * caustics;
+    finalColor += reflectionColor.rgb * glint;
+    finalColor = mix(finalColor, foamColor.rgb, clamp(foamMask, 0.0, 0.88));
+    finalColor += foam * 0.22;
+
+    float alpha = clamp(params.w * mix(deepColor.a, shallowColor.a, depthMask) * texColor.a * v_color.a, 0.0, 1.0); // 最终透明度。
+
+    return CCFragOutput(vec4(finalColor * v_color.rgb, alpha));
+  }
+}%

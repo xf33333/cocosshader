@@ -1,0 +1,138 @@
+// Effect Syntax Guide: https://docs.cocos.com/creator/manual/zh/shader/index.html
+// Sprite liquid glass material for Cocos Creator 3.8.
+
+CCEffect %{
+  techniques:
+  - name: transparent
+    passes:
+    - vert: vs:vert
+      frag: fs:frag
+      blendState:
+        targets:
+        - blend: true
+          blendSrc: src_alpha
+          blendDst: one_minus_src_alpha
+          blendSrcAlpha: src_alpha
+          blendDstAlpha: one_minus_src_alpha
+      depthStencilState:
+        depthTest: false
+        depthWrite: false
+      rasterizerState:
+        cullMode: none
+      properties:
+        alphaThreshold: { value: 0.5 }
+}%
+
+CCProgram vs %{
+  precision highp float;
+
+  #include <builtin/uniforms/cc-global>
+  #if USE_LOCAL
+    #include <builtin/uniforms/cc-local>
+  #endif
+  #if SAMPLE_FROM_RT
+    #include <common/common-define>
+  #endif
+
+  in vec3 a_position;
+  in vec2 a_texCoord;
+  in vec4 a_color;
+
+  out vec4 color;
+  out vec2 uv0;
+
+  vec4 vert () {
+    vec4 pos = vec4(a_position, 1.0);
+
+    #if USE_LOCAL
+      pos = cc_matWorld * pos;
+    #endif
+
+    #if USE_PIXEL_ALIGNMENT
+      pos = cc_matView * pos;
+      pos.xyz = floor(pos.xyz);
+      pos = cc_matProj * pos;
+    #else
+      pos = cc_matViewProj * pos;
+    #endif
+
+    uv0 = a_texCoord;
+
+    #if SAMPLE_FROM_RT
+      CC_HANDLE_RT_SAMPLE_FLIP(uv0);
+    #endif
+
+    color = a_color;
+
+    return pos;
+  }
+}%
+
+CCProgram fs %{
+  precision highp float;
+
+  #include <builtin/internal/embedded-alpha>
+  #include <builtin/internal/alpha-test>
+
+  in vec4 color;
+
+  #if USE_TEXTURE
+    in vec2 uv0;
+    #pragma builtin(local)
+    layout(set = 2, binding = 12) uniform sampler2D cc_spriteTexture;
+  #endif
+
+  const vec3 GLASS_TINT = vec3(0.68, 0.9, 1.0);
+  const float TINT_STRENGTH = 0.45;
+  const float EDGE_WIDTH = 0.09;
+  const float REFRACTION_STRENGTH = 0.08;
+  const float HIGHLIGHT_STRENGTH = 0.95;
+
+  float boxSdf (vec2 p, vec2 b) {
+    vec2 d = abs(p) - b;
+    return length(max(d, vec2(0.0))) + min(max(d.x, d.y), 0.0);
+  }
+
+  vec2 liquidDistort (vec2 uv) {
+    vec2 p = uv - 0.5;
+    float waveX = sin((p.y + p.x * 0.35) * 22.0) * 0.5 + 0.5;
+    float waveY = cos((p.x - p.y * 0.28) * 19.0) * 0.5 + 0.5;
+    return (vec2(waveX, waveY) - 0.5) * REFRACTION_STRENGTH;
+  }
+
+  float edgeMask (vec2 uv) {
+    vec2 p = uv - 0.5;
+    float d = boxSdf(p, vec2(0.5 - EDGE_WIDTH));
+    return 1.0 - smoothstep(0.0, EDGE_WIDTH, abs(d));
+  }
+
+  float highlightMask (vec2 uv) {
+    float diagonal = smoothstep(0.055, 0.0, abs(uv.x + uv.y - 0.88));
+    float topLeft = smoothstep(0.42, 0.0, length((uv - vec2(0.24, 0.78)) * vec2(1.8, 1.0)));
+    float bottomRight = smoothstep(0.38, 0.0, length((uv - vec2(0.82, 0.18)) * vec2(1.4, 1.0)));
+    return diagonal * 0.35 + topLeft * 0.28 + bottomRight * 0.18;
+  }
+
+  vec4 frag () {
+    vec4 sprite = color;
+    vec2 glassUv = vec2(0.5);
+
+    #if USE_TEXTURE
+      glassUv = uv0;
+      vec2 distortedUv = clamp(uv0 + liquidDistort(uv0), vec2(0.0), vec2(1.0));
+      sprite *= CCSampleWithAlphaSeparated(cc_spriteTexture, distortedUv);
+    #endif
+
+    float edge = edgeMask(glassUv) * sprite.a;
+    float highlight = highlightMask(glassUv) * sprite.a;
+
+    vec3 glassColor = mix(sprite.rgb, GLASS_TINT, TINT_STRENGTH);
+    glassColor += edge * HIGHLIGHT_STRENGTH;
+    glassColor += highlight * HIGHLIGHT_STRENGTH;
+    glassColor = clamp(glassColor, 0.0, 1.0);
+
+    vec4 outputColor = vec4(glassColor, sprite.a);
+    ALPHA_TEST(outputColor);
+    return outputColor;
+  }
+}%

@@ -1,0 +1,230 @@
+// Effect Syntax Guide: https://docs.cocos.com/creator/manual/zh/shader/index.html
+// ocean2.effect —— 波光粼粼海面（2D Sprite 用）：波纹扭曲 + 星状闪光 + 阳光带 + 浅深水渐变
+
+CCEffect %{
+  techniques:
+  - name: transparent
+    passes:
+    - vert: vs:vert
+      frag: fs:frag
+      blendState:
+        targets:
+        - blend: true
+          blendSrc: src_alpha
+          blendDst: one_minus_src_alpha
+          blendSrcAlpha: src_alpha
+          blendDstAlpha: one_minus_src_alpha
+      depthStencilState:
+        depthWrite: false
+      rasterizerState:
+        cullMode: None
+      properties:
+        # 基础纹理：可用白图只显示程序化海面，或叠一张水纹/法线/噪声图增强细节。
+        mainTexture:       { value: white }
+        # 浅水色（波峰/阳光带偏向这个颜色）
+        shallowColor:      { value: [0.25, 0.78, 0.95, 1.0], editor: { type: color } }
+        # 深水色（波谷/远处偏向这个颜色）
+        deepColor:         { value: [0.02, 0.18, 0.45, 1.0], editor: { type: color } }
+        # 闪光颜色（建议接近白色或略偏暖，模拟阳光反射）
+        sparkleColor:      { value: [1.0, 0.98, 0.88, 1.0],  editor: { type: color } }
+        # 阳光带颜色（水面阳光投射的暖色带）
+        sunColor:          { value: [1.0, 0.92, 0.70, 1.0],  editor: { type: color } }
+
+        # 流速：整体动画速度
+        flowSpeed:         { value: 0.6,   target: params.x }
+        # 波幅：UV 扭曲幅度（值越大水越"晃"）
+        waveStrength:      { value: 0.020, target: params.y }
+        # 波频：波纹密度（值越大波越密）
+        waveFrequency:     { value: 22.0,  target: params.z }
+        # 透明度：整体 alpha
+        alpha:             { value: 1.0,   target: params.w }
+
+        # 闪光密度：cell 数，越大闪光点越密
+        sparkleDensity:    { value: 120.0, target: sparkleParams.x }
+        # 闪光锐度：越大闪光越"点状"
+        sparkleSharpness:  { value: 24.0,  target: sparkleParams.y }
+        # 闪光强度：整体亮度
+        sparkleIntensity:  { value: 1.8,   target: sparkleParams.z }
+        # 闪烁速度：呼吸式闪烁频率
+        sparkleTwinkle:    { value: 2.0,   target: sparkleParams.w }
+
+        # 阳光带中心：UV.y 0~1，决定阳光带在画面纵向位置
+        sunCenter:         { value: 0.55,  target: sunParams.x }
+        # 阳光带宽度：值越小越窄
+        sunWidth:          { value: 0.35,  target: sunParams.y }
+        # 阳光带强度：暖光强度
+        sunIntensity:      { value: 0.9,   target: sunParams.z }
+        # Fresnel 边缘亮度：屏幕边缘的发光感
+        fresnelStrength:   { value: 0.4,   target: sunParams.w }
+
+        # 阳光带对闪光的聚集度（0=均匀分布，1=只在阳光带内）
+        sparkleBandFocus:  { value: 0.75,  target: extraParams.x }
+        # 波峰对闪光的依赖（0=任意位置都闪，1=只有波峰才闪）
+        sparkleCrestBias:  { value: 0.6,   target: extraParams.y }
+        # 泡沫强度：波峰白线的明显程度
+        foamStrength:      { value: 0.9,   target: extraParams.z }
+        # 纹理流速：mainTexture 滚动速度
+        textureFlow:       { value: 0.08,  target: extraParams.w }
+}%
+
+CCProgram vs %{
+  precision highp float;
+
+  #include <builtin/uniforms/cc-global>
+  #include <builtin/uniforms/cc-local>
+
+  in vec3 a_position;
+  in vec4 a_color;
+  in vec2 a_texCoord;
+
+  out vec4 v_color;
+  out vec2 v_uv0;
+
+  vec4 vert () {
+    vec4 pos = vec4(a_position, 1.0);
+
+    #if CC_USE_MODEL
+      pos = cc_matViewProj * cc_matWorld * pos;
+    #else
+      pos = cc_matViewProj * pos;
+    #endif
+
+    v_uv0   = a_texCoord;
+    v_color = a_color;
+
+    return pos;
+  }
+}%
+
+CCProgram fs %{
+  precision highp float;
+
+  #include <builtin/uniforms/cc-global>
+  #include <legacy/output>
+
+  in vec4 v_color;
+  in vec2 v_uv0;
+
+  uniform sampler2D mainTexture;
+
+  uniform Ocean2 {
+    vec4 shallowColor;   // 浅水色
+    vec4 deepColor;      // 深水色
+    vec4 sparkleColor;   // 闪光主色
+    vec4 sunColor;       // 阳光带颜色
+    vec4 params;         // x:flowSpeed       y:waveStrength    z:waveFreq        w:alpha
+    vec4 sparkleParams;  // x:density         y:sharpness       z:intensity       w:twinkleSpeed
+    vec4 sunParams;      // x:sunCenter       y:sunWidth        z:sunIntensity    w:fresnel
+    vec4 extraParams;    // x:sparkleBandFocus y:sparkleCrestBias z:foamStrength  w:textureFlow
+  };
+
+  // ─── 哈希 / 噪声 ─────────────────────────────────────────────────────────
+  float hash (vec2 p) {
+    return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453123);
+  }
+
+  float vnoise (vec2 p) {
+    vec2 i = floor(p);
+    vec2 f = fract(p);
+    vec2 u = f * f * (3.0 - 2.0 * f);
+    float a = hash(i);
+    float b = hash(i + vec2(1.0, 0.0));
+    float c = hash(i + vec2(0.0, 1.0));
+    float d = hash(i + vec2(1.0, 1.0));
+    return mix(mix(a, b, u.x), mix(c, d, u.x), u.y);
+  }
+
+  // ─── 多方向正弦波叠加 ─────────────────────────────────────────────────────
+  float waveLayer (vec2 uv, vec2 dir, float freq, float speed, float phase) {
+    return sin(dot(uv, normalize(dir)) * freq + speed + phase);
+  }
+
+  // ─── 星状闪光：基于 cell 哈希，配合时间相位让每个 cell 独立闪烁 ───────
+  // 返回值已经是 0~1+ 的高光强度（被 pow 锐化）。
+  float sparkle (vec2 uv, float density, float sharpness, float twinkleSpeed, float time) {
+    vec2 gp = uv * density;
+    vec2 ip = floor(gp);
+    vec2 fp = fract(gp) - 0.5;
+
+    // 每个 cell 一个随机相位 / 半径偏移
+    float h     = hash(ip);
+    float phase = h * 6.2831853;
+    // cell 内偏移，让闪光点不规则分布
+    vec2  off   = vec2(hash(ip + 13.1), hash(ip + 7.3)) - 0.5;
+    float d     = length(fp - off * 0.6);
+
+    // 时间相位决定该 cell 当前的亮度（呼吸式闪烁，含负值，clamp 到 0 让它有"熄灭"状态）
+    float life  = sin(time * twinkleSpeed + phase);
+    life        = clamp(life, 0.0, 1.0);
+
+    // 距离衰减 → 锐利的点状高光
+    float spark = 1.0 - smoothstep(0.0, 0.5, d);
+    spark       = pow(spark, sharpness);
+
+    return spark * life;
+  }
+
+  vec4 frag () {
+    vec2  uv      = v_uv0;
+    float t       = cc_time.x * params.x;
+    float waveAmp = params.y;
+    float waveF   = params.z;
+
+    // ── 波纹（3 个不同方向频率，模拟交错水波）────────────────────────
+    float wA = waveLayer(uv, vec2( 1.0,  0.30), waveF,        t * 2.3, 0.0);
+    float wB = waveLayer(uv, vec2(-0.55, 1.00), waveF * 1.42, t * 1.7, 1.6);
+    float wC = waveLayer(uv, vec2( 0.85, -0.65), waveF * 0.78, t * 2.9, 2.3);
+    float wave = (wA + wB * 0.65 + wC * 0.5) / 2.15;     // -1 ~ 1 之间
+
+    // ── UV 扭曲：让底图也跟着波动 ────────────────────────────────────
+    vec2 distort = vec2(wA * 0.7 + wB * 0.3,
+                        wB * 0.6 + wC * 0.4) * waveAmp;
+    float texFlow = extraParams.w;
+    vec2 flowUv  = uv + distort + vec2(t * texFlow, -t * texFlow * 0.5);
+    vec4 texCol  = texture(mainTexture, flowUv);
+
+    // ── 基础水色：根据波高度在深/浅水之间过渡 ────────────────────────
+    float waterT = clamp(wave * 0.5 + 0.5, 0.0, 1.0);
+    vec3  water  = mix(deepColor.rgb, shallowColor.rgb, waterT);
+
+    // ── 阳光带（横向高斯，让闪光集中在画面某一带）───────────────────
+    float band   = exp(-pow((uv.y - sunParams.x) / max(sunParams.y, 0.001), 2.0));
+    // 带内更亮的水色
+    water        = mix(water, water + sunColor.rgb * 0.35, band * sunParams.z * 0.6);
+
+    // ── 星状闪光层（两层不同密度叠加，让分布更自然）─────────────────
+    // 第一层叠加波形扰动后的 UV，使闪光跟随水波移动
+    vec2 spUv1   = uv + distort * 1.5 + vec2(t * 0.02, t * 0.015);
+    vec2 spUv2   = uv * 1.7 + distort * 0.8 + vec2(-t * 0.018, t * 0.022);
+    float sp1    = sparkle(spUv1, sparkleParams.x,        sparkleParams.y, sparkleParams.w,        cc_time.x);
+    float sp2    = sparkle(spUv2, sparkleParams.x * 1.7,  sparkleParams.y * 0.8, sparkleParams.w * 1.4, cc_time.x + 13.0);
+    float spark  = (sp1 + sp2 * 0.7) * sparkleParams.z;
+
+    // 仅在波峰附近 + 阳光带内才出现明显闪光（粼粼感来源）
+    float crest      = smoothstep(0.45, 0.95, wave);
+    float bandFocus  = clamp(extraParams.x, 0.0, 1.0);
+    float crestBias  = clamp(extraParams.y, 0.0, 1.0);
+    float spMask     = mix(1.0, band, bandFocus) * mix(1.0, crest, crestBias);
+    spark           *= spMask;
+
+    // ── 顶部细泡沫线（波峰白线）──────────────────────────────────────
+    float foam   = smoothstep(0.78, 1.0, wave + vnoise(uv * waveF * 0.8 + t) * 0.15);
+    foam        *= extraParams.z;
+
+    // ── Fresnel-ish 边缘提亮（屏幕边缘略亮，营造视野远端发光感）───
+    float edge   = pow(1.0 - abs(uv.y - 0.5) * 2.0, 2.0);
+    float rim    = edge * sunParams.w;
+
+    // ── 颜色合成 ─────────────────────────────────────────────────────
+    vec3 color   = water * texCol.rgb;
+    color       += sunColor.rgb     * band  * sunParams.z * 0.4;     // 阳光带主体
+    color       += sparkleColor.rgb * spark;                          // 粼粼闪光
+    color       += shallowColor.rgb * foam;                           // 波峰泡沫
+    color       += sparkleColor.rgb * rim   * 0.25;                   // 边缘高光
+
+    // ── 透明度 ───────────────────────────────────────────────────────
+    float alpha  = clamp(params.w * shallowColor.a * texCol.a * v_color.a, 0.0, 1.0);
+
+    return CCFragOutput(vec4(color * v_color.rgb, alpha));
+  }
+}%

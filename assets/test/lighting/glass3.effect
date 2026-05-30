@@ -1,0 +1,166 @@
+// Effect Syntax Guide: https://docs.cocos.com/creator/manual/zh/shader/index.html
+// Sprite glass shape — glass3 Shadertoy math ported as a self-contained sprite glass.
+//
+// 使用方法：将此 effect 挂到 Sprite，sprite 本身变成圆角玻璃形状。
+// 玻璃形状使用原版 glass3 超椭圆（rb1/rb2/rb3），镜头折射 + 模糊 + 渐变高光。
+// 玻璃形状外完全透明。
+
+CCEffect %{
+  techniques:
+  - name: transparent
+    passes:
+    - vert: vs:vert
+      frag: fs:frag
+      blendState:
+        targets:
+        - blend: true
+          blendSrc: src_alpha
+          blendDst: one_minus_src_alpha
+          blendSrcAlpha: src_alpha
+          blendDstAlpha: one_minus_src_alpha
+      depthStencilState:
+        depthTest: false
+        depthWrite: false
+      rasterizerState:
+        cullMode: none
+      properties:
+        alphaThreshold: { value: 0.5 }
+}%
+
+CCProgram vs %{
+  precision highp float;
+
+  #include <builtin/uniforms/cc-global>
+  #if USE_LOCAL
+    #include <builtin/uniforms/cc-local>
+  #endif
+  #if SAMPLE_FROM_RT
+    #include <common/common-define>
+  #endif
+
+  in vec3 a_position;
+  in vec2 a_texCoord;
+  in vec4 a_color;
+
+  out vec4 color;
+  out vec2 uv0;
+
+  vec4 vert () {
+    vec4 pos = vec4(a_position, 1.0);
+
+    #if USE_LOCAL
+      pos = cc_matWorld * pos;
+    #endif
+
+    #if USE_PIXEL_ALIGNMENT
+      pos = cc_matView * pos;
+      pos.xyz = floor(pos.xyz);
+      pos = cc_matProj * pos;
+    #else
+      pos = cc_matViewProj * pos;
+    #endif
+
+    uv0 = a_texCoord;
+
+    #if SAMPLE_FROM_RT
+      CC_HANDLE_RT_SAMPLE_FLIP(uv0);
+    #endif
+
+    color = a_color;
+    return pos;
+  }
+}%
+
+CCProgram fs %{
+  precision highp float;
+
+  #include <builtin/internal/embedded-alpha>
+  #include <builtin/internal/alpha-test>
+
+  in vec4 color;
+
+  #if USE_TEXTURE
+    in vec2 uv0;
+    #pragma builtin(local)
+    layout(set = 2, binding = 12) uniform sampler2D cc_spriteTexture;
+  #endif
+
+  // 玻璃 frosted 底色（蓝白）
+  const vec3  GLASS_TINT = vec3(0.72, 0.88, 1.0);
+  // tint 混合强度（0=纯 sprite 内容, 1=纯玻璃色）
+  const float TINT_MIX   = 0.38;
+  // 模糊步长，约对应 720p 的 0.5/720
+  const float BLUR_STEP  = 0.0015;
+
+  vec4 sampleSprite (vec2 uv) {
+    vec4 s = color;
+    #if USE_TEXTURE
+      s *= CCSampleWithAlphaSeparated(cc_spriteTexture, clamp(uv, vec2(0.0), vec2(1.0)));
+    #endif
+    return s;
+  }
+
+  vec4 frag () {
+    vec2 uv = vec2(0.5);
+    #if USE_TEXTURE
+      uv = uv0;
+    #endif
+
+    // ---- 原版 glass3 超椭圆形状（UV 对称，玻璃形状随 sprite 缩放） ----
+    vec2  m2        = uv - 0.5;
+    float roundedBox = pow(abs(m2.x), 8.0) + pow(abs(m2.y), 8.0);
+
+    float rb1 = clamp((1.0  - roundedBox * 10000.0) * 8.0,  0.0, 1.0); // 玻璃内部
+    float rb2 = clamp((0.95 - roundedBox *  9500.0) * 16.0, 0.0, 1.0)  // 边框亮环
+              - clamp((0.9  - roundedBox *  9500.0) * 16.0, 0.0, 1.0);
+    float rb3 = clamp((1.5  - roundedBox * 11000.0) * 2.0,  0.0, 1.0)  // 阴影渐变带
+              - clamp((1.0  - roundedBox * 11000.0) * 2.0,  0.0, 1.0);
+
+    // 玻璃形状外：完全透明
+    float transition = smoothstep(0.0, 1.0, rb1 + rb2);
+    if (transition <= 0.0) {
+      return vec4(0.0);
+    }
+
+    // ---- 原版镜头折射 ----
+    vec2 lens = (uv - 0.5) * (1.0 - roundedBox * 5000.0) + 0.5;
+
+    // ---- 原版 9×9 box blur ----
+    vec4  blurColor = vec4(0.0);
+    float total     = 0.0;
+    for (int x = -4; x <= 4; x++) {
+      for (int y = -4; y <= 4; y++) {
+        blurColor += sampleSprite(lens + vec2(float(x), float(y)) * BLUR_STEP);
+        total     += 1.0;
+      }
+    }
+    blurColor /= total;
+
+    // ---- 原版梯度光照 ----
+    float gradient = clamp((clamp( m2.y, 0.0,    0.2)       + 0.1) / 2.0, 0.0, 1.0)
+                   + clamp((clamp(-m2.y, -1000.0, 0.2) * rb3 + 0.1) / 2.0, 0.0, 1.0);
+
+    // ---- 玻璃颜色合成 ----
+    // 1. 模糊内容 + frosted 蓝白色（确保白 sprite 也可见）
+    vec3 glassColor = mix(blurColor.rgb, GLASS_TINT, TINT_MIX);
+    // 2. 原版梯度亮度（上亮下暗）
+    glassColor += rb1 * gradient * 0.45;
+    // 3. 边框高光（原版 rb2*0.3，提至 0.72 以显著可见）
+    glassColor += rb2 * 0.72;
+    // 4. 斜向镜面高光光斑
+    float sparkle = smoothstep(0.04, 0.0, abs(uv.x + uv.y - 0.78)) * rb1
+                  + smoothstep(0.025, 0.0, abs(uv.x + uv.y - 1.20)) * rb1;
+    glassColor += sparkle * 0.40;
+    glassColor = clamp(glassColor, 0.0, 1.0);
+
+    // ---- alpha：玻璃形状 × sprite alpha ----
+    // 内部半透明（~52%），边框接近不透明（~88%）
+    float spriteAlpha = sampleSprite(uv).a;
+    float glassAlpha  = clamp(rb1 * 0.52 + rb2 * 0.88 + sparkle * 0.25, 0.0, 0.95);
+    glassAlpha *= spriteAlpha;
+
+    vec4 fragColor = vec4(glassColor, glassAlpha);
+    ALPHA_TEST(fragColor);
+    return fragColor;
+  }
+}%

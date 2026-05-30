@@ -1,0 +1,115 @@
+CCEffect %{
+  techniques:
+  - name: transparent
+    passes:
+    - vert: vs:vert
+      frag: fs:frag
+      blendState:
+        targets:
+        - blend: true
+          blendSrc: src_alpha
+          blendDst: one
+          blendSrcAlpha: src_alpha
+          blendDstAlpha: one_minus_src_alpha
+      depthStencilState:
+        depthWrite: false
+      rasterizerState:
+        cullMode: None
+      properties:
+        # 基础纹理：控制激光内部流动纹理，可用白图只显示程序化光效。
+        mainTexture: { value: white }
+        # 激光颜色：rgb 控制颜色，alpha 会影响外层辉光透明度。
+        laserColor: { value: [0.12, 0.78, 1.0, 1.0], editor: { type: color } }
+        # 中心亮芯宽度：数值越大，激光中心实线越粗。
+        coreSize: { value: 0.12, target: params.x }
+        # 外层辉光衰减：数值越大，边缘辉光越收束。
+        glowSize: { value: 1.8, target: params.y }
+        # 流动速度：控制纹理和光波沿 x 方向移动的速度。
+        speed: { value: 1.6, target: params.z }
+        # 整体亮度：控制激光最终发光强度。
+        intensity: { value: 2.2, target: params.w }
+        # 流光密度：控制横向明暗波纹的数量。
+        flowFrequency: { value: 18.0, target: params2.x }
+        # 流光强度：控制明暗波纹对亮度的影响幅度。
+        flowStrength: { value: 0.35, target: params2.y }
+        # 闪烁强度：控制随机闪动幅度，0 表示不闪烁。
+        flickerStrength: { value: 0.18, target: params2.z }
+        # 两端淡出范围：控制激光左右两端透明过渡宽度。
+        edgeFade: { value: 0.08, target: params2.w }
+}%
+
+CCProgram vs %{
+  precision highp float;
+
+  #include <builtin/uniforms/cc-global>
+  #include <builtin/uniforms/cc-local>
+
+  in vec3 a_position;
+  in vec4 a_color;
+  in vec2 a_texCoord;
+
+  out vec4 v_color;
+  out vec2 v_uv0;
+
+  vec4 vert () {
+    vec4 pos = vec4(a_position, 1.0);
+
+    #if CC_USE_MODEL
+      pos = cc_matViewProj * cc_matWorld * pos;
+    #else
+      pos = cc_matViewProj * pos;
+    #endif
+
+    v_uv0 = a_texCoord;
+    v_color = a_color;
+
+    return pos;
+  }
+}%
+
+CCProgram fs %{
+  precision highp float;
+
+  #include <builtin/uniforms/cc-global>
+  #include <legacy/output>
+
+  in vec4 v_color;
+  in vec2 v_uv0;
+
+  uniform sampler2D mainTexture;
+
+  uniform Laser {
+    vec4 laserColor; // 激光颜色，a 分量参与外层辉光透明度。
+    vec4 params;     // x: 中心亮芯宽度，y: 辉光衰减，z: 流动速度，w: 整体亮度。
+    vec4 params2;    // x: 流光密度，y: 流光强度，z: 闪烁强度，w: 两端淡出范围。
+  };
+
+  float hash (float n) {
+    return fract(sin(n) * 43758.5453123);
+  }
+
+  vec4 frag () {
+    vec2 uv = v_uv0;                  // 当前片元 UV 坐标。
+    float time = cc_time.x * params.z; // 乘上速度后的动画时间。
+
+    float distToCenter = abs(uv.y - 0.5) * 2.0; // 到激光中心线的归一化距离。
+    float coreSize = max(params.x, 0.001);      // 防止亮芯宽度为 0 导致过硬边缘。
+    float glowSize = max(params.y, 0.001);      // 防止 pow 指数过小。
+
+    float core = 1.0 - smoothstep(0.0, coreSize, distToCenter); // 中心高亮实线。
+    float glow = pow(1.0 - smoothstep(0.0, 1.0, distToCenter), glowSize); // 外层辉光。
+    float edgeMask = smoothstep(0.0, params2.w, uv.x) * smoothstep(0.0, params2.w, 1.0 - uv.x); // 左右两端淡出遮罩。
+
+    vec2 flowUv = vec2(uv.x - time, uv.y);       // 用偏移后的 UV 采样，形成横向流动。
+    vec4 texColor = texture(mainTexture, flowUv); // 基础纹理颜色。
+
+    float wave = sin((uv.x * params2.x - time * 6.28318) + sin(uv.x * 8.0 + time) * 0.7); // 流光明暗波。
+    float flow = 1.0 + wave * params2.y; // 流光对亮度的增减。
+    float flicker = mix(1.0, hash(floor(uv.x * params2.x + time * 12.0)), params2.z); // 分段随机闪烁。
+
+    vec3 color = laserColor.rgb * texColor.rgb * (core * 1.6 + glow) * flow * flicker * params.w; // 最终发光颜色。
+    float alpha = clamp((core + glow * laserColor.a) * texColor.a * edgeMask * v_color.a, 0.0, 1.0); // 最终透明度。
+
+    return CCFragOutput(vec4(color * v_color.rgb, alpha));
+  }
+}%

@@ -1,0 +1,186 @@
+// Copyright (c) 2017-2020 Xiamen Yaji Software Co., Ltd.
+// Ported from Shadertoy. Keeps the original visual logic intact.
+CCEffect %{
+  techniques:
+  - name: transparent
+    passes:
+    - vert: glass-vs:vert
+      frag: glass-fs:frag
+      depthStencilState:
+        depthTest: false
+        depthWrite: false
+      blendState:
+        targets:
+        - blend: true
+          blendSrc: src_alpha
+          blendDst: one_minus_src_alpha
+          blendSrcAlpha: src_alpha
+          blendDstAlpha: one_minus_src_alpha
+      rasterizerState:
+        cullMode: none
+      properties:
+        iChannel0:  { value: white, editor: { displayName: "背景RT(iChannel0)" } }
+        glassAlpha: { value: 1.0, editor: { slide: true, range: [0.0, 1.0], step: 0.01, tooltip: "玻璃强度：1=完整玻璃，0=直接显示背景(不折射/模糊,用于对齐检查)" } }
+        glassScale: { value: 1.0, editor: { slide: true, range: [0.05, 1.0], step: 0.01, tooltip: "玻璃占 sprite 的比例：1=铺满整个 sprite，越小玻璃越居中收缩" } }
+        bgFlipY:    { value: 0.0, editor: { slide: true, range: [0.0, 1.0], step: 1.0, tooltip: "背景 Y 翻转：0=不翻转，1=翻转(若背景上下颠倒就设为1)" } }
+}%
+
+CCProgram glass-vs %{
+  precision highp float;
+  #include <builtin/uniforms/cc-global>
+  #include <common/common-define>
+
+  in vec3 a_position;
+  in vec2 a_texCoord;
+  in vec4 a_color;
+
+  out vec2 v_uv;
+  out vec4 v_color;
+  out vec2 v_screenUv;
+
+  vec4 vert () {
+    // UI Sprite 的 a_position 已是世界坐标，只需乘 viewProj
+    vec4 clipPos = cc_matViewProj * vec4(a_position, 1.0);
+
+    v_uv = a_texCoord;
+    v_color = a_color;
+    // 由裁剪空间推导屏幕 UV（[0,1]），背景采样点随 sprite 在屏幕上的实际位置自动变化
+    v_screenUv = (clipPos.xy / clipPos.w) * 0.5 + 0.5;
+    // 平台相关的 RT 采样翻转（编辑器/不同后端 Y 方向一致）
+    CC_HANDLE_RT_SAMPLE_FLIP(v_screenUv);
+
+    return clipPos;
+  }
+}%
+
+CCProgram glass-fs %{
+  // dFdx/dFdy 在 GLES2 默认禁用，需手动开启导数扩展；GLES3/WebGL2 下该特性为核心功能，enable 无害
+  #extension GL_OES_standard_derivatives : enable
+  precision highp float;
+  #include <builtin/uniforms/cc-global>
+
+  in vec2 v_uv;
+  in vec4 v_color;
+  in vec2 v_screenUv;
+
+  uniform sampler2D iChannel0;
+
+  uniform Constants {
+    float glassAlpha;
+    float glassScale;
+    float bgFlipY;
+  };
+
+  #define iTime (cc_time.x)
+
+  // 采样背景；bgFlipY=1 时翻转 Y（纠正不同平台/编辑器 RT 上下颠倒）
+  vec3 sampleBg (vec2 sUv, float lod) {
+    float y = mix(sUv.y, 1.0 - sUv.y, bgFlipY);
+    return texture(iChannel0, vec2(sUv.x, y), lod).rgb;
+  }
+
+  // Signed distance function for a rounded rectangle
+  float sdRoundedRect (vec2 pos, vec2 halfSize, vec4 cornerRadius) {
+    // Choose radius based on quadrant
+    cornerRadius.xy = (pos.x > 0.0) ? cornerRadius.xy : cornerRadius.zw;
+    cornerRadius.x  = (pos.y > 0.0) ? cornerRadius.x  : cornerRadius.y;
+
+    vec2 q = abs(pos) - halfSize + cornerRadius.x;
+    return min(max(q.x, q.y), 0.0) + length(max(q, vec2(0.0))) - cornerRadius.x;
+  }
+
+  // 2D hash function
+  vec2 randomVec2 (vec2 co) {
+    return fract(sin(vec2(
+      dot(co, vec2(127.1, 311.7)),
+      dot(co, vec2(269.5, 183.3))
+    )) * 43758.5453);
+  }
+
+  // 原版依赖带 mipmap 的纹理 + textureLod 产生平滑模糊；Cocos 的 RT 无 mipmap，LOD 不生效。
+  // 这里改用屏幕空间圆盘模糊：半径 = 原 mip 的像素足迹 pow(2, mipLevel)，
+  // 黄金角螺旋采样保证平滑，叠加每像素+时间噪声还原原版磨砂/抖动质感。
+  vec3 getBlurredColor (vec2 uv, float mipLevel) {
+    vec2 radius = pow(2.0, mipLevel) / cc_screenSize.xy;
+    const float TAPS = 24.0;
+    const float GOLDEN = 2.39996323; // 黄金角
+    vec2 jitter = randomVec2(uv * 1.7 + vec2(iTime)) - 0.5;
+
+    vec3 col = vec3(0.0);
+    for (float i = 0.0; i < TAPS; i += 1.0) {
+      float t = (i + 0.5) / TAPS;
+      float r = sqrt(t);                       // 均匀覆盖圆盘
+      float a = i * GOLDEN + jitter.x * 6.2831853;
+      vec2 dir = vec2(cos(a), sin(a)) * r;
+      // 仅 clamp 到 [0,1] 防止采到 RT 之外（等价原版纹理 clamp-to-edge），不限制在 sprite 内
+      vec2 sUv = clamp(uv + dir * radius, vec2(0.0), vec2(1.0));
+      col += sampleBg(sUv, 0.0);
+    }
+    return col / TAPS;
+  }
+
+  vec3 saturateColor (vec3 color, float factor) {
+    float gray = dot(color, vec3(0.299, 0.587, 0.114)); // luminance
+    return mix(vec3(gray), color, factor);
+  }
+
+  // Compute refractive offset from SDF using screen-space gradients
+  vec2 computeRefractOffset (float sdf) {
+    if (sdf < 0.1) {
+      return vec2(0.0);
+    }
+
+    vec2 grad = normalize(vec2(dFdx(sdf), dFdy(sdf)));
+    float offsetAmount = pow(abs(sdf), 12.0) * -0.1;
+    return grad * offsetAmount;
+  }
+
+  // Edge highlight from screen-space gradients
+  float highlight (float sdf) {
+    if (sdf < 0.1) {
+      return 0.0;
+    }
+
+    vec2 grad = normalize(vec2(dFdx(sdf), dFdy(sdf)));
+    return 1.0 - clamp(pow(1.0 - abs(dot(grad, vec2(-1.0, 1.0))), 0.5), 0.0, 1.0);
+  }
+
+  vec4 frag () {
+    // 背景 RT 的采样点：顶点阶段由裁剪空间算好的屏幕 UV，随 sprite 在屏幕上的实际位置自动变化
+    vec2 screenUV = v_screenUv;
+
+    // 用 v_uv 的屏幕导数反推 sprite 在屏幕上的像素尺寸（长宽比/大小完全跟随 sprite 配置）
+    vec2 spritePx = vec2(
+      1.0 / max(length(vec2(dFdx(v_uv.x), dFdy(v_uv.x))), 1e-6),
+      1.0 / max(length(vec2(dFdx(v_uv.y), dFdy(v_uv.y))), 1e-6)
+    );
+
+    // 玻璃在 sprite 局部像素空间，中心在 sprite 中心；glassScale 控制玻璃占 sprite 的比例（pill 形，圆角=半高）
+    // 翻转 v_uv.y：Cocos UV 顶部为 0(Y 向下)，原版 Shadertoy fragCoord 左下原点(Y 向上)，
+    // 不翻转会导致边缘高光/垂直折射方向相反。
+    vec2 halfSize = spritePx * 0.5 * glassScale;
+    vec2 centeredUV = vec2(v_uv.x - 0.5, 0.5 - v_uv.y) * spritePx;
+    float H = halfSize.y;
+    float sdf = sdRoundedRect(centeredUV, halfSize, vec4(H));
+
+    float normalizedInside = (sdf / H) + 1.0;
+    float edgeBlendFactor = pow(normalizedInside, 12.0);
+
+    // 与原版一致：折射位移直接加在背景图(全屏 RT)的 UV 上，量为 ~0.1 个屏幕，与玻璃大小无关（随 glassAlpha 衰减）
+    vec2 sampleUV = screenUV + computeRefractOffset(normalizedInside) * glassAlpha;
+
+    float mipLevel = mix(3.5, 1.5, edgeBlendFactor);
+    vec3 blurredTex = getBlurredColor(sampleUV, mipLevel) * 0.8 + 0.2;
+    blurredTex = mix(blurredTex, pow(saturateColor(blurredTex, 2.0), vec3(0.5)), edgeBlendFactor);
+
+    blurredTex += mix(0.0, 0.5, clamp(highlight(normalizedInside) * pow(edgeBlendFactor, 5.0), 0.0, 1.0));
+
+    // glassAlpha=0：直接显示当前位置的原始背景（无折射/模糊/调色），用于对齐检查
+    vec3 rawBg = sampleBg(screenUV, 0.0);
+    vec3 glassCol = mix(rawBg, blurredTex, glassAlpha);
+
+    // 只渲染玻璃本体：boxMask 作为 alpha，区域外透明，不画背景 iChannel0
+    float boxMask = 1.0 - clamp(sdf, 0.0, 1.0);
+    return vec4(glassCol, boxMask) * v_color;
+  }
+}%

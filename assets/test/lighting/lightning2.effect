@@ -1,0 +1,163 @@
+// Effect Syntax Guide: https://docs.cocos.com/creator/manual/zh/shader/index.html
+// Ported from Shadertoy style GLSL to Cocos Creator 3.8 effect syntax.
+
+CCEffect %{
+  techniques:
+  - name: transparent
+    passes:
+    - vert: vs:vert
+      frag: fs:frag
+      blendState:
+        targets:
+        - blend: true
+          blendSrc: src_alpha
+          blendDst: one
+          blendSrcAlpha: src_alpha
+          blendDstAlpha: one
+      depthStencilState:
+        depthWrite: false
+      rasterizerState:
+        cullMode: None
+      properties:
+        # lightningColor：闪电外层辉光颜色。
+        lightningColor: { value: [0.35, 0.62, 1.0, 1.0], editor: { type: color } }
+        # coreColor：闪电核心颜色。
+        coreColor: { value: [1.0, 1.0, 1.0, 1.0], editor: { type: color } }
+        # resolution：虚拟渲染分辨率，用于从 UV 还原 Shadertoy 的 fragCoord/iResolution。
+        resolution: { value: [1280.0, 720.0, 0.0, 0.0], target: resolutionParams }
+        # boltWidth：闪电核心线宽，单位为虚拟像素。
+        boltWidth: { value: 1.5, target: lightningParams.x }
+        # glowWidth：外层辉光线宽，单位为虚拟像素。
+        glowWidth: { value: 8.0, target: lightningParams.y }
+        # segmentLength：每段闪电的最大长度。
+        segmentLength: { value: 9.0, target: lightningParams.z }
+        # alpha：整体透明度。
+        alpha: { value: 1.0, target: lightningParams.w }
+        # timeScale：动画速度。
+        timeScale: { value: 1.0, target: noiseParams.x }
+        # noiseStrength：路径随机偏移强度。
+        noiseStrength: { value: 1.0, target: noiseParams.y }
+        # startY：闪电起点高度，0 到 1。
+        startY: { value: 0.9, target: positionParams.x }
+        # endY：闪电终点高度，0 到 1。
+        endY: { value: 0.1, target: positionParams.y }
+}%
+
+CCProgram vs %{
+  precision highp float;
+
+  #include <builtin/uniforms/cc-global>
+  #include <builtin/uniforms/cc-local>
+
+  in vec3 a_position;
+  in vec4 a_color;
+  in vec2 a_texCoord;
+
+  out vec4 v_color;
+  out vec2 v_uv0;
+
+  vec4 vert () {
+    vec4 pos = vec4(a_position, 1.0);
+
+    #if CC_USE_MODEL
+      pos = cc_matViewProj * cc_matWorld * pos;
+    #else
+      pos = cc_matViewProj * pos;
+    #endif
+
+    v_color = a_color;
+    v_uv0 = a_texCoord;
+
+    return pos;
+  }
+}%
+
+CCProgram fs %{
+  precision highp float;
+
+  #include <builtin/uniforms/cc-global>
+  #include <legacy/output>
+
+  in vec4 v_color;
+  in vec2 v_uv0;
+
+  uniform Lightning2Params {
+    vec4 lightningColor;
+    vec4 coreColor;
+    vec4 resolutionParams; // xy：虚拟渲染分辨率。
+    vec4 lightningParams;  // x：核心线宽，y：辉光线宽，z：段长，w：透明度。
+    vec4 noiseParams;      // x：时间缩放，y：随机偏移强度。
+    vec4 positionParams;   // x：起点高度，y：终点高度。
+  };
+
+  float hash (vec2 p) {
+    return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453123);
+  }
+
+  vec4 lightningNoise (float segmentIndex, float time) {
+    float frame = floor(time * 18.0);
+    vec2 seed = vec2(segmentIndex, frame);
+    return vec4(
+      hash(seed + vec2(0.0, 13.7)),
+      hash(seed + vec2(5.1, 27.3)),
+      hash(seed + vec2(9.2, 41.9)),
+      hash(seed + vec2(2.6, 63.4))
+    );
+  }
+
+  vec2 safeResolution () {
+    return max(resolutionParams.xy, vec2(1.0));
+  }
+
+  float segmentDistance (vec2 p, vec2 a, vec2 b) {
+    vec2 pa = p - a;
+    vec2 ba = b - a;
+    float h = clamp(dot(pa, ba) / max(dot(ba, ba), 0.0001), 0.0, 1.0);
+    return length(pa - ba * h);
+  }
+
+  float renderLightning (vec2 fragCoord) {
+    vec2 resolution = safeResolution();
+    vec2 origin = vec2(resolution.x * 0.5, resolution.y * positionParams.x);
+    vec2 targetPoint = vec2(resolution.x * 0.5, resolution.y * positionParams.y);
+    vec2 direction = vec2(0.0, -1.0);
+    float time = cc_time.x * noiseParams.x;
+    float intensity = 0.0;
+
+    for (int i = 0; i < 100; i++) {
+      vec4 tex = lightningNoise(float(i), time);
+      vec2 toTarget = targetPoint - origin;
+      float targetDistance = length(toTarget);
+
+      if (targetDistance <= 0.5) {
+        break;
+      }
+
+      vec2 seek = normalize(toTarget) * (16.0 / (targetDistance + 1.0));
+      vec2 randomOffset = vec2(1.5, -1.0) * (vec2(-0.5, 0.0) + tex.gb);
+      direction = normalize(seek + randomOffset * noiseParams.y);
+
+      float segmentLength = min(targetDistance, max(0.1, lightningParams.z) * (tex.r + 0.1));
+      vec2 nextOrigin = origin + direction * segmentLength;
+      float distanceToBolt = segmentDistance(fragCoord, origin, nextOrigin);
+
+      float core = 1.0 - smoothstep(max(0.01, lightningParams.x), max(0.01, lightningParams.x) + 0.75, distanceToBolt);
+      float glow = 1.0 - smoothstep(max(lightningParams.x, lightningParams.y * 0.35), max(lightningParams.x, lightningParams.y), distanceToBolt);
+      intensity = max(intensity, max(core, glow * 0.45));
+
+      origin = nextOrigin;
+    }
+
+    return clamp(intensity, 0.0, 1.0);
+  }
+
+  vec4 frag () {
+    vec2 fragCoord = v_uv0 * safeResolution();
+    float intensity = renderLightning(fragCoord);
+    float coreAmount = smoothstep(0.72, 1.0, intensity);
+    vec3 color = mix(lightningColor.rgb, coreColor.rgb, coreAmount) * intensity;
+    float alpha = clamp(intensity * lightningParams.w * v_color.a, 0.0, 1.0);
+
+    return CCFragOutput(vec4(color * v_color.rgb, alpha));
+  }
+}%

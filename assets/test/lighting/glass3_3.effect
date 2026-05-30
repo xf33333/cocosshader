@@ -1,0 +1,193 @@
+// Effect Syntax Guide: https://docs.cocos.com/creator/manual/zh/shader/index.html
+// Shadertoy glass3_3 button port for Cocos Creator 3.8 Sprite.
+//
+// 使用方法：
+//   1. 给 Sprite 设置任意 SpriteFrame。
+//   2. 新建 Material，Effect 选择本文件，并赋给 Sprite 的 CustomMaterial。
+//   3. 如果 Sprite 不是正方形，设置 aspectRatio = width / height，圆形按钮就不会被拉伸。
+
+CCEffect %{
+  techniques:
+  - name: transparent
+    passes:
+    - vert: vs:vert
+      frag: fs:frag
+      blendState:
+        targets:
+        - blend: true
+          blendSrc: src_alpha
+          blendDst: one_minus_src_alpha
+          blendSrcAlpha: src_alpha
+          blendDstAlpha: one_minus_src_alpha
+      depthStencilState:
+        depthTest: false
+        depthWrite: false
+      rasterizerState:
+        cullMode: None
+      properties:
+        timeScale:    { value: 1.0, target: glassParams.x, editor: { tooltip: "动画速度" } }
+        glassRadius:  { value: 0.3, target: glassParams.y, editor: { tooltip: "玻璃圆半径" } }
+        tintStrength: { value: 0.1, target: glassParams.z, editor: { tooltip: "玻璃内部白色混合强度" } }
+        iconSpeed:    { value: 4.0, target: glassParams.w, editor: { tooltip: "暂停/播放图标切换速度" } }
+        aspectRatio:  { value: 1.0, target: shapeParams.x, editor: { tooltip: "Sprite 宽高比 width / height" } }
+        showIcon:     { value: 1.0, target: shapeParams.y, editor: { tooltip: "是否显示暂停/播放图标 (0=隐藏, 1=显示)", range: [0, 1], step: 1 } }
+}%
+
+CCProgram vs %{
+  precision highp float;
+
+  #include <builtin/uniforms/cc-global>
+  #include <builtin/uniforms/cc-local>
+
+  in vec3 a_position;
+  in vec2 a_texCoord;
+  in vec4 a_color;
+
+  out vec4 v_color;
+  out vec2 v_uv;
+
+  vec4 vert () {
+    vec4 pos = vec4(a_position, 1.0);
+
+    #if CC_USE_MODEL
+      pos = cc_matViewProj * cc_matWorld * pos;
+    #else
+      pos = cc_matViewProj * pos;
+    #endif
+
+
+    v_uv = a_texCoord;
+    v_color = a_color;
+    return pos;
+  }
+}%
+
+CCProgram fs %{
+  precision highp float;
+
+  #include <builtin/uniforms/cc-global>
+  #include <legacy/output>
+
+  in vec4 v_color;
+  in vec2 v_uv;
+
+  uniform Glass3Block {
+    vec4 glassParams;
+    vec4 shapeParams;
+  };
+
+  float remap(float value, float fromMin, float fromMax, float toMin, float toMax) {
+    return toMin + (value - fromMin) * (toMax - toMin) / (fromMax - fromMin);
+  }
+
+  float inverseSmoothstep(float edge0, float edge1, float value) {
+    return 1.0 - smoothstep(edge0, edge1, value);
+  }
+
+  vec2 getToLight(float time) {
+    return vec2(cos(time), sin(time));
+  }
+
+  float tanhApprox(float x) {
+    float e2 = exp(2.0 * x);
+    return (e2 - 1.0) / (e2 + 1.0);
+  }
+
+  float flatSin(float x, float k) {
+    return tanhApprox(k * sin(x)) / tanhApprox(k);
+  }
+
+  float smoothMin(float a, float b, float k) {
+    k *= 6.0;
+    float h = (k > 0.0) ? max(k - abs(a - b), 0.0) / k : 0.0;
+    return min(a, b) - h * h * h * k * (1.0 / 6.0);
+  }
+
+  float sdRoundedBox(in vec2 p, in vec2 b, in vec4 r) {
+    r.xy = (p.x > 0.0) ? r.xy : r.zw;
+    r.x  = (p.y > 0.0) ? r.x  : r.y;
+    vec2 q = abs(p) - b + r.x;
+    return min(max(q.x, q.y), 0.0) + length(max(q, 0.0)) - r.x;
+  }
+
+  float sdTriangle(in vec2 p, in vec2 p0, in vec2 p1, in vec2 p2) {
+    vec2 e0 = p1 - p0;
+    vec2 e1 = p2 - p1;
+    vec2 e2 = p0 - p2;
+    vec2 v0 = p - p0;
+    vec2 v1 = p - p1;
+    vec2 v2 = p - p2;
+    vec2 pq0 = v0 - e0 * clamp(dot(v0, e0) / dot(e0, e0), 0.0, 1.0);
+    vec2 pq1 = v1 - e1 * clamp(dot(v1, e1) / dot(e1, e1), 0.0, 1.0);
+    vec2 pq2 = v2 - e2 * clamp(dot(v2, e2) / dot(e2, e2), 0.0, 1.0);
+    float s = sign(e0.x * e2.y - e0.y * e2.x);
+    vec2 d = min(
+      min(vec2(dot(pq0, pq0), s * (v0.x * e0.y - v0.y * e0.x)),
+          vec2(dot(pq1, pq1), s * (v1.x * e1.y - v1.y * e1.x))),
+      vec2(dot(pq2, pq2), s * (v2.x * e2.y - v2.y * e2.x))
+    );
+    return -sqrt(d.x) * sign(d.y);
+  }
+
+  float pauseSdf(in vec2 localUv) {
+    float gap = 0.15;
+    vec2 dim = vec2(0.09, 0.22);
+    float d1 = sdRoundedBox(localUv - vec2(0.5 - gap, 0.5), dim, vec4(dim.x));
+    float d2 = sdRoundedBox(localUv - vec2(0.5 + gap, 0.5), dim, vec4(dim.x));
+    return smoothMin(d1, d2, 0.03);
+  }
+
+  float resumeSdf(in vec2 localUv) {
+    localUv = (localUv - vec2(0.5)) * 2.4 + vec2(0.45, 0.5);
+    return sdTriangle(localUv, vec2(0.1, 0.1), vec2(0.1, 0.9), vec2(0.95, 0.5)) - 0.2;
+  }
+
+  vec4 frag () {
+    float timeScale = glassParams.x == 0.0 ? 1.0 : glassParams.x;
+    float baseRadius = glassParams.y == 0.0 ? 0.3 : glassParams.y;
+    float tintStrength = glassParams.z == 0.0 ? 0.1 : glassParams.z;
+    float iconSpeed = glassParams.w == 0.0 ? 4.0 : glassParams.w;
+    float time = cc_time.x * timeScale;
+    float aspect = shapeParams.x == 0.0 ? 1.0 : max(shapeParams.x, 0.001);
+
+    vec2 uv = v_uv;
+
+    vec2 center = vec2(0.5 + sin(time * 2.0) * 0.02, 0.5);
+    float radius = baseRadius + sin(time * 2.0) * 0.01;
+    vec2 circleUv = (uv - center) * vec2(aspect, 1.0);
+    float dist = length(circleUv) - radius;
+    float circleWeight = inverseSmoothstep(0.0, 0.01, dist);
+
+    vec2 toLight = getToLight(time);
+    float edgeWeight = smoothstep(-0.04, 0.0, dist);
+    edgeWeight = pow(edgeWeight, 3.0);
+
+    vec2 selfDir = normalize(circleUv + vec2(0.0001));
+    float dotLight = dot(selfDir, toLight);
+    float sideWeight = remap(dotLight, -1.0, 1.0, 0.5, 1.0);
+    float lightWeight = pow(abs(dotLight), 2.0) * sideWeight;
+    vec3 highlightColor = mix(vec3(0.5), vec3(1.0), lightWeight);
+    edgeWeight *= remap(dotLight, -1.0, 1.0, 0.5, 1.0);
+    edgeWeight *= remap(abs(dotLight), 0.0, 1.0, 0.2, 1.0);
+
+    float radial = inverseSmoothstep(radius * 0.15, radius, length(circleUv));
+    float topGlow = inverseSmoothstep(0.0, 0.04, abs(circleUv.y - radius * 0.52))
+                  * inverseSmoothstep(radius * 0.18, radius * 0.9, abs(circleUv.x));
+    vec3 baseColor = mix(vec3(0.48, 0.74, 0.92), vec3(0.92, 0.98, 1.0), tintStrength);
+    vec3 circleColor = baseColor * (0.55 + radial * 0.35);
+    circleColor = mix(circleColor, highlightColor, edgeWeight);
+    circleColor += vec3(1.0) * (edgeWeight * 0.12 + topGlow * 0.01);//0.28->0.01
+    vec3 color = circleColor;
+
+    float showIcon = shapeParams.y;
+    vec2 localUv = circleUv / (2.0 * radius) + 0.5;
+    float pauseDist = pauseSdf(localUv);
+    float resumeDist = resumeSdf(localUv);
+    float iconMix = flatSin(time * iconSpeed, 5.0) * 0.5 + 0.5;
+    float topDist = mix(pauseDist, resumeDist, iconMix);
+    float topWeight = inverseSmoothstep(0.0, 0.01, topDist) * circleWeight * step(0.5, showIcon);
+    color = mix(color, vec3(0.9), topWeight);
+
+    return CCFragOutput(vec4(color, circleWeight * 0.92));
+  }
+}%

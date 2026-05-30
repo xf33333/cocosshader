@@ -1,0 +1,121 @@
+CCEffect %{
+  techniques:
+  - name: transparent
+    passes:
+    - vert: vs:vert
+      frag: fs:frag
+      blendState:
+        targets:
+        - blend: true
+          blendSrc: src_alpha
+          blendDst: one_minus_src_alpha
+          blendSrcAlpha: src_alpha
+          blendDstAlpha: one_minus_src_alpha
+      depthStencilState:
+        depthWrite: false
+      rasterizerState:
+        cullMode: None
+      properties:
+        # 基础纹理：水面底图，可用白图只显示程序化海水颜色。
+        mainTexture: { value: white }
+        # 浅水颜色：靠近波峰和高光处偏向这个颜色。
+        shallowColor: { value: [0.08, 0.72, 0.92, 0.82], editor: { type: color } }
+        # 深水颜色：波谷和暗部偏向这个颜色。
+        deepColor: { value: [0.0, 0.18, 0.42, 0.82], editor: { type: color } }
+        # 泡沫颜色：用于波峰处的白色细线。
+        foamColor: { value: [0.85, 1.0, 1.0, 1.0], editor: { type: color } }
+        # 波浪速度：控制整体水面流动速度。
+        waveSpeed: { value: 0.8, target: params.x }
+        # 波浪强度：控制 UV 扭曲幅度。
+        waveStrength: { value: 0.035, target: params.y }
+        # 波浪密度：控制水面波纹数量。
+        waveFrequency: { value: 18.0, target: params.z }
+        # 透明度：控制整体水面透明程度。
+        alpha: { value: 0.9, target: params.w }
+        # 高光强度：控制波峰亮边和泡沫明显程度。
+        highlightStrength: { value: 0.65, target: params2.x }
+        # 纹理流动速度：控制底图采样滚动速度。
+        textureSpeed: { value: 0.12, target: params2.y }
+        # 水面明暗对比：控制深浅色混合差异。
+        colorContrast: { value: 1.15, target: params2.z }
+        # 泡沫阈值：数值越大，泡沫越少。
+        foamThreshold: { value: 0.72, target: params2.w }
+}%
+
+CCProgram vs %{
+  precision highp float;
+
+  #include <builtin/uniforms/cc-global>
+  #include <builtin/uniforms/cc-local>
+
+  in vec3 a_position;
+  in vec4 a_color;
+  in vec2 a_texCoord;
+
+  out vec4 v_color;
+  out vec2 v_uv0;
+
+  vec4 vert () {
+    vec4 pos = vec4(a_position, 1.0);
+
+    #if CC_USE_MODEL
+      pos = cc_matViewProj * cc_matWorld * pos;
+    #else
+      pos = cc_matViewProj * pos;
+    #endif
+
+    v_uv0 = a_texCoord;
+    v_color = a_color;
+
+    return pos;
+  }
+}%
+
+CCProgram fs %{
+  precision highp float;
+
+  #include <builtin/uniforms/cc-global>
+  #include <legacy/output>
+
+  in vec4 v_color;
+  in vec2 v_uv0;
+
+  uniform sampler2D mainTexture;
+
+  uniform OceanWater {
+    vec4 shallowColor; // 浅水颜色。
+    vec4 deepColor;    // 深水颜色。
+    vec4 foamColor;    // 泡沫颜色。
+    vec4 params;       // x: 波浪速度，y: 波浪强度，z: 波浪密度，w: 透明度。
+    vec4 params2;      // x: 高光强度，y: 纹理流动速度，z: 水面明暗对比，w: 泡沫阈值。
+  };
+
+  float waveLayer (vec2 uv, vec2 dir, float frequency, float speed, float phase) {
+    float wavePos = dot(uv, normalize(dir)) * frequency + speed + phase;
+    return sin(wavePos);
+  }
+
+  vec4 frag () {
+    vec2 uv = v_uv0;
+    float time = cc_time.x * params.x;
+
+    float waveA = waveLayer(uv, vec2(1.0, 0.25), params.z, time * 2.2, 0.0);
+    float waveB = waveLayer(uv, vec2(-0.45, 1.0), params.z * 1.35, time * 1.6, 1.7);
+    float waveC = waveLayer(uv, vec2(0.8, -0.6), params.z * 0.72, time * 2.8, 2.4);
+    float combinedWave = (waveA + waveB * 0.65 + waveC * 0.45) / 2.1;
+
+    vec2 distortion = vec2(waveA * 0.7 + waveB * 0.3, waveB * 0.6 + waveC * 0.4) * params.y;
+    vec2 flowUv = uv + distortion + vec2(time * params2.y, -time * params2.y * 0.45);
+    vec4 texColor = texture(mainTexture, flowUv);
+
+    float waterMix = clamp(combinedWave * 0.5 * params2.z + 0.5, 0.0, 1.0);
+    vec3 waterColor = mix(deepColor.rgb, shallowColor.rgb, waterMix);
+
+    float highlight = smoothstep(0.35, 1.0, combinedWave) * params2.x;
+    float foam = smoothstep(params2.w, 1.0, combinedWave + sin((uv.x + uv.y) * params.z * 1.8 - time * 4.0) * 0.12);
+    vec3 finalColor = mix(waterColor * texColor.rgb, foamColor.rgb, clamp(highlight + foam, 0.0, 1.0));
+
+    float finalAlpha = clamp(params.w * shallowColor.a * deepColor.a * texColor.a * v_color.a, 0.0, 1.0);
+    return CCFragOutput(vec4(finalColor * v_color.rgb, finalAlpha));
+  }
+}%

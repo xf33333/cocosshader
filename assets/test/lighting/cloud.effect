@@ -1,0 +1,154 @@
+// Effect Syntax Guide: https://docs.cocos.com/creator/manual/zh/shader/index.html
+ 
+CCEffect %{
+  techniques:
+  - name: transparent
+    passes:
+    - vert: vs:vert
+      frag: fs:frag
+      blendState:
+        targets:
+        - blend: true
+          blendSrc: src_alpha
+          blendDst: one_minus_src_alpha
+          blendSrcAlpha: src_alpha
+          blendDstAlpha: one_minus_src_alpha
+      depthStencilState:
+        depthWrite: false
+      rasterizerState:
+        cullMode: None
+      properties:
+        # 基础纹理：可用白图只显示程序化云层，也可叠加噪声贴图细节。
+        mainTexture: { value: white }
+        # 云朵主色：rgb 控制云体颜色，alpha 控制整体透明度。
+        cloudColor: { value: [1.0, 1.0, 1.0, 0.88], editor: { type: color } }
+        # 背光阴影色：用于云层较薄处，避免云朵过于平。
+        shadowColor: { value: [0.58, 0.68, 0.82, 0.55], editor: { type: color } }
+        # 背景天空色：云层透明边缘会轻微混入该颜色。
+        skyColor: { value: [0.46, 0.74, 1.0, 0.0], editor: { type: color } }
+        # 漂移速度：控制云层横向流动速度。
+        speed: { value: 0.12, target: params.x }
+        # 云层缩放：数值越大，云团越密集。
+        scale: { value: 3.2, target: params.y }
+        # 云量阈值：数值越大，云越少。
+        coverage: { value: 0.48, target: params.z }
+        # 边缘柔和：控制云朵边缘过渡宽度。
+        softness: { value: 0.28, target: params.w }
+        # 细节强度：控制高频噪声对云边缘的影响。
+        detailStrength: { value: 0.55, target: params2.x }
+        # 明暗对比：控制云体内部层次。
+        contrast: { value: 1.35, target: params2.y }
+        # 光照方向：x/y 控制云层受光方向。
+        lightDir: { value: [0.65, 0.45], target: params2.zw }
+}%
+
+CCProgram vs %{
+  precision highp float;
+
+  #include <builtin/uniforms/cc-global>
+  #include <builtin/uniforms/cc-local>
+
+  in vec3 a_position;
+  in vec4 a_color;
+  in vec2 a_texCoord;
+
+  out vec4 v_color;
+  out vec2 v_uv0;
+
+  vec4 vert () {
+    vec4 pos = vec4(a_position, 1.0);
+
+    #if CC_USE_MODEL
+      pos = cc_matViewProj * cc_matWorld * pos;
+    #else
+      pos = cc_matViewProj * pos;
+    #endif
+
+    v_uv0 = a_texCoord;
+    v_color = a_color;
+
+    return pos;
+  }
+}%
+
+CCProgram fs %{
+  precision highp float;
+
+  #include <builtin/uniforms/cc-global>
+  #include <legacy/output>
+
+  in vec4 v_color;
+  in vec2 v_uv0;
+
+  uniform sampler2D mainTexture;
+
+  uniform Cloud {
+    vec4 cloudColor;  // 云朵主色，a 分量控制整体透明度。
+    vec4 shadowColor; // 云层阴影色，a 分量控制阴影混合强度。
+    vec4 skyColor;    // 背景天空色，a 分量可用于额外背景混合。
+    vec4 params;      // x: 漂移速度，y: 云层缩放，z: 云量阈值，w: 边缘柔和。
+    vec4 params2;     // x: 细节强度，y: 明暗对比，zw: 光照方向。
+  };
+
+  float hash (vec2 p) {
+    return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453123);
+  }
+
+  float noise (vec2 p) {
+    vec2 i = floor(p);
+    vec2 f = fract(p);
+    vec2 u = f * f * (3.0 - 2.0 * f);
+
+    float a = hash(i);
+    float b = hash(i + vec2(1.0, 0.0));
+    float c = hash(i + vec2(0.0, 1.0));
+    float d = hash(i + vec2(1.0, 1.0));
+
+    return mix(mix(a, b, u.x), mix(c, d, u.x), u.y);
+  }
+
+  float fbm (vec2 p) {
+    float value = 0.0;
+    float amplitude = 0.5;
+
+    for (int i = 0; i < 5; i++) {
+      value += noise(p) * amplitude;
+      p = p * 2.02 + vec2(17.13, 9.27);
+      amplitude *= 0.5;
+    }
+
+    return value;
+  }
+
+  vec4 frag () {
+    vec2 uv = v_uv0;
+    float time = cc_time.x * params.x;
+    float cloudScale = max(params.y, 0.001);
+    float edgeSoftness = max(params.w, 0.001);
+
+    vec2 wind = vec2(time, time * 0.18);
+    vec2 cloudUv = uv * cloudScale + wind;
+    float baseCloud = fbm(cloudUv);
+    float detailCloud = fbm(cloudUv * 2.7 - wind * 1.8);
+    float cloudShape = mix(baseCloud, baseCloud * detailCloud * 1.8, clamp(params2.x, 0.0, 1.0));
+
+    float cloudMask = smoothstep(params.z, params.z + edgeSoftness, cloudShape);
+    float edgeMask = smoothstep(0.0, 0.12, uv.x) * smoothstep(0.0, 0.12, 1.0 - uv.x);
+    edgeMask *= smoothstep(0.0, 0.12, uv.y) * smoothstep(0.0, 0.12, 1.0 - uv.y);
+
+    vec2 lightDir = normalize(params2.zw + vec2(0.0001, 0.0001));
+    float lightNoise = fbm(cloudUv + lightDir * 0.35);
+    float shadeNoise = fbm(cloudUv - lightDir * 0.45);
+    float light = clamp((lightNoise - shadeNoise) * params2.y + 0.62, 0.0, 1.0);
+
+    vec4 texColor = texture(mainTexture, uv + wind * 0.25);
+    vec3 cloudTint = mix(shadowColor.rgb, cloudColor.rgb, light);
+    cloudTint = mix(cloudTint, cloudColor.rgb, smoothstep(0.55, 1.0, cloudShape));
+
+    vec3 finalColor = mix(skyColor.rgb, cloudTint * texColor.rgb, cloudMask);
+    float alpha = cloudMask * edgeMask * cloudColor.a * texColor.a * v_color.a;
+    alpha = clamp(alpha + skyColor.a * (1.0 - cloudMask), 0.0, 1.0);
+
+    return CCFragOutput(vec4(finalColor * v_color.rgb, alpha));
+  }
+}%

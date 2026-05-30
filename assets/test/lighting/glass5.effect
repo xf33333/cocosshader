@@ -1,0 +1,82 @@
+// Shadertoy port: liquid glass distortion + erase circle
+// eraseCenter: 擦除圆心（UV 坐标，默认 (-1,-1) 在画面外，相当于不擦除）
+// eraseRadius: 擦除半径（UV 单位，默认 0.05），eraseEdge 控制软边宽度
+// iChannel1  : 背景图
+
+CCEffect %{
+  techniques:
+  - name: opaque
+    passes:
+    - vert: glass5-vs:vert
+      frag: glass5-fs:frag
+      blendState:
+        targets:
+        - blend: false
+      rasterizerState:
+        cullMode: none
+      depthStencilState:
+        depthTest: false
+        depthWrite: false
+      properties:
+        iChannel1:    { value: white }
+        eraseCenter:  { value: [-1.0, -1.0], editor: { type: vec2 } }
+        eraseRadius:  { value: 0.05,         editor: { slide: true, range: [0.0, 0.5], step: 0.001 } }
+        eraseEdge:    { value: 0.01,         editor: { slide: true, range: [0.0, 0.05], step: 0.001 } }
+}%
+
+CCProgram glass5-vs %{
+  precision highp float;
+  #include <builtin/uniforms/cc-global>
+  #include <builtin/uniforms/cc-local>
+  #if SAMPLE_FROM_RT
+    #include <common/common-define>
+  #endif
+  in vec3 a_position;
+  in vec2 a_texCoord;
+
+  out vec2 v_uv;
+
+  vec4 vert () {
+    v_uv = a_texCoord;
+    #if SAMPLE_FROM_RT
+      CC_HANDLE_RT_SAMPLE_FLIP(v_uv);
+    #endif
+    return cc_matProj * (cc_matView) * vec4(a_position, 1.0);
+  }
+}%
+
+CCProgram glass5-fs %{
+  precision highp float;
+  #include <legacy/output>
+
+  in vec2 v_uv;
+
+  uniform sampler2D iChannel1;
+
+  uniform Constants {
+    vec2  eraseCenter;
+    float eraseRadius;
+    float eraseEdge;
+  };
+
+  vec2 hash22(vec2 p) {
+    p = vec2(dot(p, vec2(127.1, 311.7)), dot(p, vec2(269.5, 183.3)));
+    return fract(sin(p) * 4375.5);
+  }
+
+  vec4 frag () {
+    vec2 u = v_uv;
+
+    // 擦除遮罩：圆心处 mask=1（清晰），圆外 mask=0（玻璃）
+    float dist = length(u - eraseCenter);
+    float mask = smoothstep(eraseRadius, eraseRadius - eraseEdge, dist);
+
+    // 玻璃效果：噪声偏移采样 * 0.9
+    vec4 glass = texture(iChannel1, u + hash22(u) * 0.1) * 0.9;
+    // 清晰效果：原图 * 1.1（与原版 Shadertoy Image pass 一致）
+    vec4 clean = texture(iChannel1, u) * 1.1;
+
+    vec4 col = mix(glass, clean, mask);
+    return CCFragOutput(col);
+  }
+}%

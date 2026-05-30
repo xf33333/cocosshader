@@ -1,0 +1,47 @@
+{
+  "__type__": "cc.Material",
+  "_name": "",
+  "_objFlags": 0,
+  "__editorExtras__": {},
+  "_native": "",
+  "_effectAsset": {
+    "__uuid__": "9bc68cf2-8ad1-4119-9c53-08ef46f57645",
+    "__expectedType__": "cc.EffectAsset"
+  },
+  "_techIdx": 0,
+  "_defines": [
+    {}
+  ],
+  "_states": [
+    {
+      "rasterizerState": {},
+      "depthStencilState": {},
+      "blendState": {
+        "targets": [
+          {}
+        ]
+      }
+    }
+  ],
+  "_props": [
+    {
+      "waterColor": {
+        "__type__": "cc.Color",
+        "r": 24,
+        "g": 137,
+        "b": 241,
+        "a": 255
+      },
+      "waveSize": 6,
+      "clarity": 45,
+      "surfaceThickness": 0,
+      "reflectionStrength": 0,
+      "refractionStrength": 0,
+      "causticStrength": 1.15,
+      "groundScale": 0,
+      "depthScale": 1,
+      "groundExposure": 0.25,
+      "viewScale": 90
+    }
+  ]
+}
